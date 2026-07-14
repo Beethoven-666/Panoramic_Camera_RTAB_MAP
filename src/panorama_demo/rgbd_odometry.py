@@ -854,14 +854,53 @@ class _Open3DBackend:
             source_cloud,
             reference_cloud,
             config.evaluation_distance_mm / 1000.0,
-            np.asarray(transformation, dtype=np.float64),
+            np.asarray(transformation, dtype=np.float64) if converged else np.eye(4, dtype=np.float64),
         )
+
+        fitness_value = float(evaluation.fitness)
+        rmse_m_value = float(evaluation.inlier_rmse)
+
+        # Fallback to robust FPFH+ICP if primary hybrid RGB-D odometry fails or has poor fitness
+        if not converged or fitness_value < config.minimum_fitness:
+            # Fallback to Robust Point-to-Plane ICP with identity initialization
+            # This avoids FPFH's tendency to produce massive false rotations on flat surfaces
+            source_cloud.estimate_normals(
+                self.o3d.geometry.KDTreeSearchParamHybrid(radius=0.1, max_nn=30)
+            )
+            reference_cloud.estimate_normals(
+                self.o3d.geometry.KDTreeSearchParamHybrid(radius=0.1, max_nn=30)
+            )
+
+            loss = self.o3d.pipelines.registration.TukeyLoss(k=0.1)
+            p2l = self.o3d.pipelines.registration.TransformationEstimationPointToPlane(loss)
+
+            result_icp = self.o3d.pipelines.registration.registration_icp(
+                source_cloud,
+                reference_cloud,
+                config.evaluation_distance_mm / 1000.0,
+                np.eye(4, dtype=np.float64),
+                p2l,
+                self.o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100),
+            )
+
+            if result_icp.fitness > fitness_value:
+                converged = True
+                transformation = result_icp.transformation
+                information = self.o3d.pipelines.registration.get_information_matrix_from_point_clouds(
+                    source_cloud,
+                    reference_cloud,
+                    config.evaluation_distance_mm / 1000.0,
+                    transformation,
+                )
+                fitness_value = float(result_icp.fitness)
+                rmse_m_value = float(result_icp.inlier_rmse)
+
         return {
             "converged": bool(converged),
             "source_to_reference": _pose_m_to_mm(transformation),
             "information": information,
-            "fitness": float(evaluation.fitness),
-            "rmse_mm": float(evaluation.inlier_rmse) * 1000.0,
+            "fitness": fitness_value,
+            "rmse_mm": rmse_m_value * 1000.0,
             "backend": "open3d_rgbd",
         }
 

@@ -48,6 +48,21 @@ def test_default_capture_uses_motion_capped_auto_exposure() -> None:
     assert legacy_formal_keys.isdisjoint(config["stitch"])
 
 
+def test_default_rgbd_photo_mode_preserves_single_trigger_safety_contract() -> None:
+    photo_mode = load_config()["capture"]["photo_mode"]
+
+    assert photo_mode == {
+        "enabled": True,
+        "fastest_common_fps": True,
+        "exposure_us": 800,
+        "trigger_out_delay_us": 0,
+        "capture_timeout_ms": 8000,
+        "prime_attempts": 1,
+        "prime_timeout_ms": 1500,
+        "gate_settle_ms": 250,
+    }
+
+
 def test_unrestricted_auto_exposure_config_is_explicitly_diagnostic() -> None:
     config = load_config(
         Path(__file__).resolve().parents[1]

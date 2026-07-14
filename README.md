@@ -19,7 +19,7 @@ Open3D RGB-D Odometry + Pose Graph
 
 | 命令 | 用途 |
 |---|---|
-| `g305-capture` | 采集同步 Gemini 305 RGB-D 会话 |
+| `g305-capture` | 采集连续流或照片模式驱动的低帧率同步 RGB-D 会话 |
 | `g305-panorama` | 正式 RGB-D 序列全景入口 |
 | `unistitch-sequence` | 一个版本内保留的弃用别名；运行同一 RGB-D 流程，不含 UniStitch 回退 |
 | `generate-panorama-demo` | 生成带标定、对齐深度和已知 SE(3) 轨迹的合成会话 |
@@ -148,6 +148,56 @@ powershell -ExecutionPolicy Bypass -File .\scripts\register_orbbec_metadata.ps1
 脚本会优先使用项目内 `.conda`，必要时请求管理员权限。完成后重新插拔相机。短采集后应检查 `manifest.json` 的 `metadata_support`，以及 `frames.csv` 中曝光、增益、帧号、sensor timestamp 和 RGB-D 时间差是否持续有效。
 
 ## 采集 Gemini 305 RGB-D
+
+### 照片模式驱动的低帧率 RGB-D 序列
+
+不新增桌面程序；照片模式复用现有采集入口：
+
+```powershell
+g305-capture `
+  --photo-mode `
+  --output .\data\captures
+```
+
+该命令不显示视频。它在配置分辨率下枚举彩色与 Y16 深度 profile，选择两者共同支持的最高 FPS，然后以“单张拍照”作为序列帧持续采集，不增加人工限速。实际帧率由软件触发、完整同步 RGB-D 收帧、对齐和同步写盘共同决定，因此表现为较低帧率的视频式采集。按 `Q`、`Esc` 或 `Ctrl+C` 结束；也可使用已有的 `--duration` 或 `--max-frames`：
+
+```powershell
+g305-capture --photo-mode --max-frames 120 --output .\data\captures
+g305-capture --photo-mode --duration 20 --output .\data\captures
+```
+
+如果不存在尺寸一致、可同步的 RGB-D profile，会在发出正式触发前失败，不会退化为只拍 RGB。
+
+准备阶段执行以下固定安全流程：
+
+```text
+停止旧流
+  → SOFTWARE_TRIGGERING
+  → Trigger Out Enable = true
+  → frames_per_trigger = 1
+  → 物理 Trigger Out gate 关闭
+  → 用不会到达外部端口的软件触发预热 RGB-D Pipeline
+  → 确认能够取得新的完整同步 RGB-D 帧并回读配置
+  → 等待预热触发完全静默且门控稳定
+  → 开始逐帧照片序列
+```
+
+预热可能需要内部 `trigger_capture()`，但预热期间物理 gate 必须保持关闭；在打开 gate 前还会等待一个完整静默窗口并排空迟到帧，因此内部触发不能成为序列的外部脉冲。无法关闭或回读物理 gate、无法关闭设备定时自动采集、预热/静默验证失败或同步配置回读不一致时，照片模式拒绝就绪。
+
+序列中的每一帧都具有严格的一对一语义：
+
+- 每帧只调用一次正式 `device.trigger_capture()`；`SOFTWARE_TRIGGERING`、`Trigger Out Enable=true` 和 `frames_per_trigger=1` 始终保持有效；
+- 等待该触发产生的全新、完整同步 RGB-D 帧，不把预热帧、积压旧帧或只有彩色的帧计入序列；
+- 上一帧收帧、对齐和落盘完成后才发下一次触发，不存在并发触发；
+- 任一帧的触发调用、收帧、曝光元数据、解码、对齐或写盘失败都会立即终止序列，不自动重触发，也不发布 formal session。
+
+每个成功序列帧都向当前 RGB-D session 追加一张彩色图、一张对齐深度图和一条 `frames.csv` 记录；会话同时包含 `calibration.json`、深度比例、时间戳、逐帧曝光及同步元数据。结束时程序停止 Pipeline、恢复设备设置并最终更新 `manifest.json` 的实际帧数、有效采集 FPS 和 clean-shutdown 状态。正在写入、强制终止或关闭/恢复失败的会话会保持 `formal_stitch_allowed=false`，严格会话加载器也会拒绝 `clean_shutdown!=true`，不能发布部分扫描。
+
+照片模式的安全默认值位于 `capture.photo_mode`：功能默认启用；自动选择共同最高 RGB-D FPS；彩色曝光 `800 µs`；Trigger Out 延时 `0 µs`；正式触发及唯一一次 gate-off 预热触发最长等待 `8000 ms`；预热响应完成后再验证 `1500 ms` 静默窗口；gate 状态改变后等待 `250 ms`。预热超时不会重触发，避免迟到响应与第一张正式照片混淆。这些值是内部安全默认值，普通用户不需要为了得到正式会话而调整它们。
+
+照片序列与下面的连续流模式都必须独占同一台 Gemini 305；运行前关闭 OrbbecViewer、Flash 工具和其它占用相机的进程。
+
+### 连续移动 RGB-D 序列
 
 正式采集使用 [`configs/demo.yaml`](configs/demo.yaml)：
 

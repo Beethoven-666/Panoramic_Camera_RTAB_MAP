@@ -115,6 +115,9 @@ def _clear_delivery_files(output: Path) -> None:
     _invalidate_delivery_marker(output)
     for name in _DELIVERY_FILES[1:]:
         (output / name).unlink(missing_ok=True)
+    # Clear RTAB-Map bridge deliverables on cleanup
+    for name in ("map.db", "cloud.ply", "rtabmap_raw_poses.json"):
+        (output / name).unlink(missing_ok=True)
     for pending in output.glob(".*.pending.*"):
         if pending.is_file():
             pending.unlink()
@@ -442,8 +445,9 @@ def _full_projection_frames(
 
 
 def _validate_backend_config(stitch_config: dict[str, Any]) -> None:
-    if str(stitch_config.get("pose_backend", "open3d_rgbd")) != "open3d_rgbd":
-        raise ValueError("Formal pose_backend must be open3d_rgbd")
+    backend = str(stitch_config.get("pose_backend", "open3d_rgbd"))
+    if backend not in {"open3d_rgbd", "rtabmap_rgbd"}:
+        raise ValueError("Formal pose_backend must be open3d_rgbd or rtabmap_rgbd")
     if str(stitch_config.get("sequence_blend_mode", "scan_seam")) != "scan_seam":
         raise ValueError("scan_seam is the only formal sequence render mode")
     projection = dict(stitch_config.get("rgbd_projection", {}))
@@ -641,6 +645,7 @@ def _run_pipeline(
     *,
     odometry_backend: object | None = None,
 ) -> dict[str, Any]:
+    started = time.perf_counter()
     output = args.output.expanduser().resolve()
     # This is deliberately the first filesystem action in a task.  Even a
     # malformed configuration must not leave a previous success marker live.
@@ -713,36 +718,89 @@ def _run_pipeline(
     odometry_config = RGBDOdometryConfig.from_mapping(
         stitch_config.get("rgbd_odometry")
     )
-    graph_mapping = dict(stitch_config.get("pose_graph", {}))
-    nonadjacent_gap = int(graph_mapping.pop("nonadjacent_max_gap", 2))
-    graph_config = PoseGraphConfig.from_mapping(graph_mapping)
-    pose_thresholds = PoseQualityThresholds.from_mapping(
-        stitch_config.get("pose_quality")
-    )
-    started = time.perf_counter()
-    edges, optional_edge_failures = _estimate_pose_edges(
-        pose_frames,
-        session.calibration,
-        odometry_config,
-        backend=odometry_backend,
-        nonadjacent_gap=nonadjacent_gap,
-    )
-    pose_graph = optimize_rgbd_pose_graph(
-        pose_frames,
-        edges,
-        config=graph_config,
-        backend=odometry_backend,
-        enforce_edge_quality=not diagnostic_force,
-    )
-    pose_quality_result = validate_pose_trajectory(
-        pose_graph, thresholds=pose_thresholds
-    )
-    pose_quality = pose_quality_result.as_dict()
-    if not diagnostic_force and not pose_quality_result.quality_pass:
-        raise RuntimeError(
-            "RGB-D pose trajectory quality gate failed: "
-            + "; ".join(pose_quality_result.failure_reasons)
+    pose_backend = str(stitch_config.get("pose_backend", "open3d_rgbd"))
+    if pose_backend == "rtabmap_rgbd":
+        rtabmap_config = dict(stitch_config.get("rtabmap", {}))
+        bridge_path = rtabmap_config.get("bridge_path", "native/rtabmap_native_bridge/rtabmap_native_bridge.exe")
+        project_root = Path(__file__).resolve().parent.parent.parent
+        exe_path = project_root / bridge_path
+        if not exe_path.exists():
+            exe_path = Path(bridge_path)
+            
+        import subprocess
+        env = os.environ.copy()
+        env["PARENT_PYTHON_EXE"] = sys.executable
+        cmd = [str(exe_path), "--input", str(args.input), "--output", str(output)]
+        if getattr(args, "config", None):
+            cmd += ["--config", str(args.config)]
+        if diagnostic_force:
+            cmd += ["--diagnostic-force"]
+        print(f"Running RTAB-Map bridge: {' '.join(cmd)}")
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"RTAB-Map bridge failed (code {res.returncode}): {res.stderr or res.stdout}")
+            
+        from .rtabmap_export import load_rtabmap_result
+        pose_graph = load_rtabmap_result(output)
+        edges = list(pose_graph.edges)
+        
+        # Load optional edge failures from json if it exists
+        raw_json_path = output / "rtabmap_raw_poses.json"
+        optional_edge_failures = []
+        if raw_json_path.exists():
+            try:
+                with raw_json_path.open("r", encoding="utf-8") as f:
+                    raw_data = json.load(f)
+                    optional_edge_failures = raw_data.get("optional_edge_failures", [])
+            except Exception:
+                pass
+                
+        pose_thresholds = PoseQualityThresholds.from_mapping(
+            stitch_config.get("pose_quality")
         )
+        pose_quality_result = validate_pose_trajectory(
+            pose_graph, thresholds=pose_thresholds
+        )
+        pose_quality = pose_quality_result.as_dict()
+        if not diagnostic_force and not pose_quality_result.quality_pass:
+            raise RuntimeError(
+                "RGB-D pose trajectory quality gate failed: "
+                + "; ".join(pose_quality_result.failure_reasons)
+            )
+    else:
+        odometry_config = RGBDOdometryConfig.from_mapping(
+            stitch_config.get("rgbd_odometry")
+        )
+        graph_mapping = dict(stitch_config.get("pose_graph", {}))
+        nonadjacent_gap = int(graph_mapping.pop("nonadjacent_max_gap", 2))
+        graph_config = PoseGraphConfig.from_mapping(graph_mapping)
+        pose_thresholds = PoseQualityThresholds.from_mapping(
+            stitch_config.get("pose_quality")
+        )
+        started = time.perf_counter()
+        edges, optional_edge_failures = _estimate_pose_edges(
+            pose_frames,
+            session.calibration,
+            odometry_config,
+            backend=odometry_backend,
+            nonadjacent_gap=nonadjacent_gap,
+        )
+        pose_graph = optimize_rgbd_pose_graph(
+            pose_frames,
+            edges,
+            config=graph_config,
+            backend=odometry_backend,
+            enforce_edge_quality=not diagnostic_force,
+        )
+        pose_quality_result = validate_pose_trajectory(
+            pose_graph, thresholds=pose_thresholds
+        )
+        pose_quality = pose_quality_result.as_dict()
+        if not diagnostic_force and not pose_quality_result.quality_pass:
+            raise RuntimeError(
+                "RGB-D pose trajectory quality gate failed: "
+                + "; ".join(pose_quality_result.failure_reasons)
+            )
     pose_values = [pose_graph.pose_for(frame.frame_id) for frame in pose_frames]
 
     projection_config = dict(stitch_config.get("rgbd_projection", {}))
@@ -1012,7 +1070,7 @@ def _run_pipeline(
         "schema": "gemini305-panorama-delivery/v2",
         "published_utc": datetime.now(timezone.utc).isoformat(),
         "quality_pass": True,
-        "pose_backend": "open3d_rgbd",
+        "pose_backend": pose_backend,
         "projection": "orthographic_side_scan",
         "seam_backend": "graphcut_depth_constrained",
         "blend_backend": "opencv_multiband_narrow_owner_boundary",

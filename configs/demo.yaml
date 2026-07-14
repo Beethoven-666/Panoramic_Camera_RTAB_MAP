@@ -26,6 +26,21 @@ capture:
   depth_png_compression: 1
   save_raw_depth: false
 
+  # No-preview, one-trigger-per-frame RGB-D photo sequence used by
+  # g305-capture --photo-mode. It runs without artificial throttling and
+  # selects the highest common color/depth FPS at the configured resolution.
+  photo_mode:
+    enabled: true
+    fastest_common_fps: true
+    exposure_us: 800
+    trigger_out_delay_us: 0
+    capture_timeout_ms: 8000
+    # A timed-out priming trigger is never retried: an unresolved response
+    # would make the first formal frame ambiguous after the output gate opens.
+    prime_attempts: 1
+    prime_timeout_ms: 1500
+    gate_settle_ms: 250
+
 stitch:
   pose_backend: open3d_rgbd
   adaptive_layout: true

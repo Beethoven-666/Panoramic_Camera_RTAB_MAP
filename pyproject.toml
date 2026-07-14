@@ -7,7 +7,7 @@ name = "gemini305-rgbd-panorama"
 version = "0.1.0"
 description = "Fail-closed Gemini 305 RGB-D side-scan panorama pipeline"
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.10,<3.15"
 dependencies = [
     "numpy>=1.26",
     "open3d>=0.19,<0.20",

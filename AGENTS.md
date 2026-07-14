@@ -50,6 +50,7 @@ git diff --check
 | `configs/capture_640x480.yaml` | 低带宽诊断配置，不是正式默认 |
 | `configs/capture_unrestricted_auto_exposure.yaml` | 无限 AE 与非交付诊断的一体化配置 |
 | `capture_orbbec.py` | Gemini 305 同步采集、COLOR_STREAM 软件对齐、曝光限制、元数据和异步写盘 |
+| `photo_capture.py` | 无预览 RGB-D 照片序列状态机、软件触发、外部 Trigger Out 门控、最快共同 profile 与逐帧落盘 |
 | `session.py` | 严格 RGB-D 会话、标定、aligned depth、曝光/时间戳和毫米单位契约 |
 | `quality.py` | 缩略图画质、视觉运动、主扫描段、pose-node 布局和基于真实 SE(3)/足迹的渲染源选择 |
 | `rgbd_odometry.py` | Open3D 延迟导入、RGB-D odometry、边质量、pose graph、SE(3) 与轨迹审计 |
@@ -62,7 +63,7 @@ git diff --check
 
 CLI：
 
-- `g305-capture`
+- `g305-capture`（连续流；`--photo-mode` 使用逐帧拍照实现低帧率序列）
 - `g305-panorama`
 - `unistitch-sequence`（弃用别名，同一 RGB-D 流程）
 - `unistitch-pair`（可选历史诊断）
@@ -83,6 +84,8 @@ CLI：
 `raw_depth_path`、`depth_path` 或其它目录不能冒充 aligned depth。RGB 线性去畸变，深度最近邻；黑色 RGB 仍可为有效内容。项目内部深度与位姿平移始终为毫米，只有 Open3D 适配层临时转换为米。缺标定、深度、单位、对齐 provenance、曝光或时间戳是结构失败，诊断模式也不能绕过。
 
 新采集的 `calibration.json` 必须写出明确 `depth_alignment` 标记。不要丢失 CSV 中的曝光、时间戳和深度比例。
+
+照片模式也必须输出同一严格 RGB-D 会话，不能移植成 RGB-only 截图。`g305-capture --photo-mode` 固定使用 `SOFTWARE_TRIGGERING`、`Trigger Out Enable=true` 和 `frames_per_trigger=1`；准备阶段只有在 SBU 物理输出门已回读为关闭时才允许唯一一次内部触发预热，预热超时不得重触发，并须在打开 gate 前证明迟到触发已经静默。准备完成后以单次拍照循环形成低帧率序列：每个序列帧只调用一次正式 `device.trigger_capture()`，上一帧完整收取、对齐和落盘后才能触发下一帧，失败路径不得重触发。该模式不得显示视频，不增加人工限速；profile 自动选择限于配置分辨率下彩色与 Y16 深度共同支持的最高 FPS。照片会话成功关闭前 `formal_stitch_allowed=false`；严格加载器必须拒绝缺失/未知 manifest 或 `clean_shutdown!=true`，诊断模式也不能绕过。
 
 ## 5. 位姿、投影和选源边界
 
@@ -134,6 +137,7 @@ MultiBand 只能在 owner 验证之后运行。每条相邻 owner 边界使用�
 | 测试 | 重点 |
 |---|---|
 | `test_capture_calibration.py` | 相机属性、AE 上限、对齐 provenance、标定 |
+| `test_photo_capture.py` | SOFTWARE_TRIGGERING、SBU gate-off 预热/静默、最快共同 RGB-D FPS、逐帧单次正式触发、失败停止、会话落盘与恢复 |
 | `test_session.py` | 严格会话、曝光/时间、aligned/raw、尺寸和毫米单位 |
 | `test_quality.py` | 画质、运动、主段、pose nodes、SE(3)/足迹选源 |
 | `test_rgbd_odometry.py` | 单位、边、信息矩阵、图连接、SE(3)、轨迹、延迟导入 |
