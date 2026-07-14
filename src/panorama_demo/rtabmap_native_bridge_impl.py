@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
-import os
 import sqlite3
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +24,7 @@ from .rgbd_odometry import (
     PoseGraphConfig,
     PoseQualityThresholds,
     RGBDOdometryConfig,
+    _graph_connected,
     estimate_pair_rgbd_odometry,
     optimize_rgbd_pose_graph,
     validate_pose_trajectory,
@@ -36,6 +34,8 @@ from .session import (
     load_rgbd_session,
     read_aligned_depth_mm,
 )
+
+RTABMAP_EXPORT_VERSION = "rtabmap-native-bridge-export/v1"
 
 
 def _read_bgr(path: Path) -> np.ndarray:
@@ -128,7 +128,6 @@ def _estimate_pose_edges(
 ) -> tuple[list[Any], list[dict[str, object]]]:
     edges: list[Any] = []
     optional_failures: list[dict[str, object]] = []
-    pair_total = len(pose_frames) - 1
     for index in range(1, len(pose_frames)):
         reference = pose_frames[index - 1]
         source = pose_frames[index]
@@ -279,6 +278,56 @@ def save_to_sqlite(
     conn.close()
 
 
+def build_three_d_export_report(
+    pose_frames: list[RGBDFrame],
+    poses: list[np.ndarray],
+    edges: list[Any],
+    *,
+    map_db_name: str,
+    cloud_ply_name: str,
+    diagnostic_force: bool,
+) -> dict[str, Any]:
+    """Build the auditable 3D export report required by the project proposal.
+
+    The proposal mandates that the 3D export report expose node count, edge
+    count, loop-closure count, valid depth ratio, pose-graph connectivity,
+    scale unit and export version so the RTAB-Map deliverables stay traceable.
+    """
+    node_ids = tuple(int(frame.frame_id) for frame in pose_frames)
+    # Non-adjacent / uncertain RGB-D constraints are the offline analogue of
+    # loop closures: extra graph edges beyond the sequential scan chain.
+    loop_closure_count = sum(1 for edge in edges if bool(getattr(edge, "uncertain", False)))
+    depth_ratios: list[float] = []
+    for edge in edges:
+        depth_ratios.append(
+            min(
+                float(edge.reference_valid_depth_ratio),
+                float(edge.source_valid_depth_ratio),
+            )
+        )
+    minimum_valid_depth_ratio = min(depth_ratios) if depth_ratios else None
+    mean_valid_depth_ratio = (
+        float(sum(depth_ratios) / len(depth_ratios)) if depth_ratios else None
+    )
+    return {
+        "export_version": RTABMAP_EXPORT_VERSION,
+        "diagnostic_only": bool(diagnostic_force),
+        "node_count": len(node_ids),
+        "edge_count": len(edges),
+        "adjacent_edge_count": len(edges) - loop_closure_count,
+        "loop_closure_count": loop_closure_count,
+        "minimum_valid_depth_ratio": minimum_valid_depth_ratio,
+        "mean_valid_depth_ratio": mean_valid_depth_ratio,
+        "pose_graph_connected": bool(_graph_connected(node_ids, edges)),
+        "internal_pose_scale_unit": "mm",
+        "map_db_scale_unit": "m",
+        "cloud_ply_scale_unit": "m",
+        "frame_ids": list(node_ids),
+        "map_db": map_db_name,
+        "cloud_ply": cloud_ply_name,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="RTAB-Map Windows Native Bridge Emulator")
     parser.add_argument("--input", type=Path, required=True, help="Input RGB-D session directory")
@@ -422,8 +471,23 @@ def main() -> None:
         ply_path = output_dir / "cloud.ply"
         pcd = generate_color_point_cloud(pose_frames, pose_values, session.calibration)
         o3d.io.write_point_cloud(str(ply_path), pcd)
-        
-        # C. Raw poses json for bridge communication
+
+        # C. Auditable 3D export report (node/edge/loop counts, valid depth
+        #    ratio, connectivity, scale unit and export version).
+        three_d_export = build_three_d_export_report(
+            pose_frames,
+            pose_values,
+            edges,
+            map_db_name=db_path.name,
+            cloud_ply_name=ply_path.name,
+            diagnostic_force=bool(diagnostic_force),
+        )
+        report_path = output_dir / "rtabmap_export_report.json"
+        report_path.write_text(
+            json.dumps(three_d_export, indent=2), encoding="utf-8"
+        )
+
+        # D. Raw poses json for bridge communication
         poses_payload = {
             "keyframes": [
                 {
@@ -445,6 +509,7 @@ def main() -> None:
             ],
             "optional_edge_failures": optional_edge_failures,
             "layout_metadata": layout_metadata,
+            "three_d_export": three_d_export,
         }
         
         json_path = output_dir / "rtabmap_raw_poses.json"

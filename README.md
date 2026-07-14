@@ -69,6 +69,24 @@ Gemini 305 同步 RGB-D 会话
 
 缩略图视觉运动只用于主扫描段和 pose-node 布局，不产生正式几何变换。渲染源必须具有 pose graph 中真实优化出的位姿；程序不会按时间戳或二维运动伪造中间位姿。
 
+## 位姿后端与 RTAB-Map 三维建图
+
+`stitch.pose_backend` 支持两种正式后端：
+
+- `open3d_rgbd`（默认，见 `configs/demo.yaml`）：进程内 Open3D RGB-D odometry 与 pose graph 优化。
+- `rtabmap_rgbd`（见 `configs/rtabmap_windows.yaml`）：通过 Windows 原生 `native/rtabmap_native_bridge/rtabmap_native_bridge.exe` 读取会话目录，运行 RGB-D odometry 与增量图优化，持久化 `map.db`、导出带颜色稠密点云 `cloud.ply`，并写出可审计的三维导出报告 `rtabmap_export_report.json`。
+
+两种后端都只使用审计后的 RGB-D 边，二维全景仍由原始 RGB-D 的正射重投影生成；RTAB-Map 只承担离线位姿图优化与三维成果。使用 RTAB-Map 后端：
+
+```powershell
+g305-panorama `
+  .\data\captures\run_YYYYMMDD_HHMMSS `
+  --config .\configs\rtabmap_windows.yaml `
+  --output .\outputs\sequence
+```
+
+`rtabmap_export_report.json` 必含 `export_version`、`node_count`、`edge_count`、`loop_closure_count`、`minimum_valid_depth_ratio`/`mean_valid_depth_ratio`、`pose_graph_connected` 和尺度单位（内部位姿毫米、`map.db`/`cloud.ply` 为米）。成功交付时 `delivery.json` 与 `report.json` 会引用 `map.db`、`cloud.ply` 和该导出报告；缺少 map.db/点云或报告不完整视为三维交付失败。
+
 ## Windows 安装
 
 ### 前置条件

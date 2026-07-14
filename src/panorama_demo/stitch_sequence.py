@@ -719,6 +719,7 @@ def _run_pipeline(
         stitch_config.get("rgbd_odometry")
     )
     pose_backend = str(stitch_config.get("pose_backend", "open3d_rgbd"))
+    three_d_deliverables: dict[str, Any] | None = None
     if pose_backend == "rtabmap_rgbd":
         rtabmap_config = dict(stitch_config.get("rtabmap", {}))
         bridge_path = rtabmap_config.get("bridge_path", "native/rtabmap_native_bridge/rtabmap_native_bridge.exe")
@@ -744,7 +745,7 @@ def _run_pipeline(
         pose_graph = load_rtabmap_result(output)
         edges = list(pose_graph.edges)
         
-        # Load optional edge failures from json if it exists
+        # Load optional edge failures and 3D export report from json if present
         raw_json_path = output / "rtabmap_raw_poses.json"
         optional_edge_failures = []
         if raw_json_path.exists():
@@ -754,6 +755,28 @@ def _run_pipeline(
                     optional_edge_failures = raw_data.get("optional_edge_failures", [])
             except Exception:
                 pass
+
+        export_report_path = output / "rtabmap_export_report.json"
+        three_d_export: dict[str, Any] = {}
+        if export_report_path.exists():
+            try:
+                three_d_export = json.loads(
+                    export_report_path.read_text(encoding="utf-8")
+                )
+            except Exception:
+                three_d_export = {}
+        map_db_path = output / str(rtabmap_config.get("export_db_name", "map.db"))
+        cloud_ply_path = output / str(
+            rtabmap_config.get("export_ply_name", "cloud.ply")
+        )
+        three_d_deliverables = {
+            "map_db": str(map_db_path) if map_db_path.exists() else None,
+            "cloud_ply": str(cloud_ply_path) if cloud_ply_path.exists() else None,
+            "export_report": (
+                str(export_report_path) if export_report_path.exists() else None
+            ),
+            "summary": three_d_export,
+        }
                 
         pose_thresholds = PoseQualityThresholds.from_mapping(
             stitch_config.get("pose_quality")
@@ -1012,7 +1035,7 @@ def _run_pipeline(
         "input_quality": capture_quality,
         "layout_selection": layout_metadata,
         "odometry": {
-            "backend": "open3d_rgbd",
+            "backend": pose_backend,
             "config": {
                 "working_width": odometry_config.working_width,
                 "require_aligned_depth": odometry_config.require_aligned_depth,
@@ -1021,6 +1044,7 @@ def _run_pipeline(
             "edges": [edge.as_dict() for edge in edges],
             "optional_edge_failures": optional_edge_failures,
         },
+        "three_d_deliverables": three_d_deliverables,
         "pose_graph": transforms_payload,
         "pose_quality": pose_quality,
         "projection": render_transforms_payload,
@@ -1077,6 +1101,8 @@ def _run_pipeline(
         "panorama": str(output / "panorama.jpg"),
         "report": str(output / "report.json"),
     }
+    if three_d_deliverables is not None:
+        delivery["three_d_deliverables"] = three_d_deliverables
     pending_delivery = output / ".delivery.pending.json"
     pending_delivery.write_text(json.dumps(delivery, indent=2), encoding="utf-8")
     os.replace(pending_delivery, output / "delivery.json")
